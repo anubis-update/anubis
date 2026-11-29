@@ -232,6 +232,90 @@ test('Control Center settings persist live, reject insecure URLs and respect loc
   assert.throws(() => stopped.configure(settings), { code: 'POLICY_DENIED' })
 })
 
+function installedIdentity (url = 'wss://cc.example/ws/v1/device') {
+  const keys = U.generateKeyPair()
+  return {
+    keys,
+    identity: {
+      deviceId: 'd'.repeat(90),
+      keyId: 'k'.repeat(90),
+      publicKey: keys.publicKey,
+      privateKey: keys.privateKey,
+      serverPublicKey: U.generateKeyPair().publicKey,
+      url
+    }
+  }
+}
+
+test('an installed control-center identity must be complete and must not keep the private key in status', () => {
+  const { api } = makeApi()
+  const { store, raw } = memStore({ p: (s) => 'enc:' + s, u: (s) => s.replace(/^enc:/, '') })
+  const channel = createControlChannel({ api, store, WebSocket, enabled: true, url: 'wss://old.example/ws/v1/device' })
+  const { keys, identity } = installedIdentity()
+  for (const value of [null, { ...identity, serverPublicKey: 1 }, { ...identity, deviceId: 4 }]) {
+    assert.throws(() => channel.installIdentity(value), { code: 'INVALID_REQUEST' })
+  }
+  assert.throws(() => channel.installIdentity({ ...identity, url: 'ws://cc.example/ws/v1/device' }), { code: 'INSECURE_TRANSPORT' })
+  assert.throws(() => channel.installIdentity({ ...identity, url: 'wss://user:secret@cc.example/ws/v1/device' }), { code: 'INVALID_URL' })
+  assert.equal(raw(), null)
+  store.setKilled(true)
+  assert.equal(channel.status().killed, true)
+  const status = channel.installIdentity(identity)
+  assert.equal(status.enrolled, true)
+  assert.equal(status.killed, false)
+  assert.equal(status.state, 'idle')
+  assert.equal(status.deviceId, 'd'.repeat(80))
+  assert.equal(status.keyId, 'k'.repeat(80))
+  assert.equal(status.url, 'wss://cc.example/ws/v1/device')
+  assert.equal(raw().privateKey, 'enc:' + keys.privateKey)
+  assert.equal(raw().killed, false)
+  assert.equal(status.keyProtected, true)
+  assert.equal(JSON.stringify(status).includes(keys.privateKey), false)
+})
+
+test('the control manager enables and dials only after a complete identity is accepted', () => {
+  const { api } = makeApi()
+  const { store, raw } = memStore({ p: (s) => 'enc:' + s, u: (s) => s.replace(/^enc:/, '') })
+  const sockets = []
+  class FakeSocket {
+    constructor (url) { sockets.push(url) }
+    on () {}
+    send () {}
+    close () {}
+  }
+  let saved = null
+  const manager = createControlManager({
+    io: { read: () => saved, write: (next) => { saved = next } },
+    createChannel: settings => createControlChannel({
+      api,
+      store,
+      WebSocket: FakeSocket,
+      enabled: settings.enabled,
+      url: settings.url
+    })
+  })
+  const { keys, identity } = installedIdentity()
+  try {
+    assert.throws(() => manager.installIdentity({ ...identity, url: 'ws://cc.example/ws/v1/device' }), { code: 'INSECURE_TRANSPORT' })
+    assert.throws(() => manager.installIdentity({ ...identity, url: 'wss://user:secret@cc.example/ws/v1/device' }), { code: 'INVALID_URL' })
+    assert.throws(() => manager.installIdentity({ ...identity, privateKey: 1 }), { code: 'INVALID_REQUEST' })
+    assert.equal(saved, null)
+    assert.equal(store.identity(), null)
+    assert.equal(sockets.length, 0)
+    const status = manager.installIdentity(identity)
+    assert.deepEqual(saved, { enabled: true, autoConnect: true, url: 'wss://cc.example/ws/v1/device' })
+    assert.deepEqual(sockets, ['wss://cc.example/ws/v1/device'])
+    assert.equal(status.enrolled, true)
+    assert.equal(status.settings.enabled, true)
+    assert.equal(status.settings.autoConnect, true)
+    assert.equal(raw().privateKey, 'enc:' + keys.privateKey)
+    assert.equal(JSON.stringify(status).includes(keys.privateKey), false)
+    assert.equal(JSON.stringify(saved).includes(keys.privateKey), false)
+  } finally {
+    manager.dispose()
+  }
+})
+
 test('disabled by default / insecure url refused / not enrolled', async () => {
   const { api } = makeApi()
   const { store } = memStore()

@@ -111,6 +111,64 @@ test('createCdpClient rejects in-flight calls when the transport closes', async 
   await assert.rejects(promise, /closed/)
 })
 
+test('cdp listeners stay on their session and unsubscribe removes them', () => {
+  const transport = fakeTransport()
+  const client = createCdpClient(transport)
+  const browser = []
+  const first = []
+  const second = []
+  const off = client.on('Page.frameNavigated', (params) => browser.push(params))
+  client.on('Page.frameNavigated', (params) => first.push(params), 'S1')
+  client.on('Page.frameNavigated', (params) => second.push(params), 'S2')
+  transport.emitMessage({ method: 'Page.frameNavigated', params: { url: 'browser' } })
+  transport.emitMessage({ method: 'Page.frameNavigated', sessionId: 'S1', params: { url: 'first' } })
+  off()
+  transport.emitMessage({ method: 'Page.frameNavigated', params: { url: 'after' } })
+  transport.emitMessage({ method: 'Page.frameNavigated', sessionId: 'S2', params: { url: 'second' } })
+  assert.deepEqual(browser, [{ url: 'browser' }])
+  assert.deepEqual(first, [{ url: 'browser' }, { url: 'first' }, { url: 'after' }])
+  assert.deepEqual(second, [{ url: 'browser' }, { url: 'after' }, { url: 'second' }])
+})
+
+test('a relaunch waits until the previous browser process exits', async () => {
+  const spawns = []
+  const f = launchFixture({
+    spawn: (cmd, args, opts) => {
+      const child = new EventEmitter()
+      child.cmd = cmd
+      child.args = args
+      child.opts = opts
+      child.exitCode = null
+      child.signalCode = null
+      child.killed = false
+      child.kill = () => { child.killed = true }
+      spawns.push(child)
+      return child
+    }
+  })
+  const first = await f.launch.launcher({ id: 'one' })
+  const seen = []
+  const stopWatching = first.onExit(() => seen.push('exit'))
+  first.close()
+  assert.equal(spawns[0].killed, true)
+  let settled = false
+  const next = f.launch.launcher({ id: 'two' }).then((handle) => { settled = true; return handle })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+  assert.equal(spawns.length, 1)
+  stopWatching()
+  spawns[0].exitCode = 0
+  spawns[0].emit('exit', 0, null)
+  const handle = await next
+  assert.equal(settled, true)
+  assert.deepEqual(seen, [])
+  assert.equal(spawns.length, 2)
+  assert.equal(spawns[1].killed, false)
+  handle.close()
+  spawns[1].exitCode = 0
+  spawns[1].emit('exit', 0, null)
+})
+
 function launchFixture (overrides = {}) {
   const spawns = []
   const copies = []
