@@ -232,6 +232,41 @@ test('Control Center settings persist live, reject insecure URLs and respect loc
   assert.throws(() => stopped.configure(settings), { code: 'POLICY_DENIED' })
 })
 
+test('control-center settings reject query and fragment URLs and keep the saved endpoint', () => {
+  let saved = null
+  let disposed = 0
+  const manager = createControlManager({
+    io: { read: () => saved, write: next => { saved = next } },
+    createChannel: settings => ({
+      status: () => ({ enabled: settings.enabled, enrolled: false, killed: false, url: settings.url }),
+      connect () {},
+      dispose () { disposed++ }
+    })
+  })
+  try {
+    const good = { enabled: true, autoConnect: false, url: 'wss://cc.example/ws/v1/device' }
+    manager.configure(good)
+    assert.deepEqual(saved, good)
+    const persisted = saved
+    const disposedBefore = disposed
+    for (const url of [
+      'wss://cc.example/ws/v1/device?token=secret',
+      'wss://cc.example/ws/v1/device#session',
+      'wss://cc.example/ws/v1/device/?token=secret'
+    ]) {
+      assert.throws(() => manager.configure({ ...good, url }), { code: 'INVALID_URL' })
+    }
+    assert.equal(saved, persisted)
+    assert.equal(disposed, disposedBefore)
+    assert.equal(JSON.stringify(saved).includes('secret'), false)
+    manager.configure({ ...good, url: '  wss://cc.example/ws/v1/device  ' })
+    assert.deepEqual(saved, good)
+    assert.equal(manager.status().settings.url, 'wss://cc.example/ws/v1/device')
+  } finally {
+    manager.dispose()
+  }
+})
+
 test('disabled by default / insecure url refused / not enrolled', async () => {
   const { api } = makeApi()
   const { store } = memStore()

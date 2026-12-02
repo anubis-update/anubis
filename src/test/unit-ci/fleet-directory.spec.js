@@ -77,3 +77,128 @@ test('runtime uses the directory, then the backup domain, then the other gateway
     await runtime.stop()
   }
 })
+
+async function until (predicate) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (predicate()) return
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.fail('condition was not met')
+}
+
+function runtimeWith (dir, { fetchImpl, createAgent, onStatus = () => {} }) {
+  return createFleetRuntime({
+    userData: dir,
+    port: 9,
+    header: 'ab'.repeat(32),
+    version: '5.7.58',
+    identityImpl: () => ({ id: '11111111-1111-4111-8111-111111111111' }),
+    fetchImpl,
+    onStatus,
+    createAgent
+  })
+}
+
+test('a saved gateway is dialed when the fleet directory cannot be fetched', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anubis-fleet-cached-'))
+  const saved = fleet.validate(document)
+  const gateway = saved.gateways.find(item => item.id === 'vps2')
+  fleet.writeState(fleet.statePath(dir), { fleet: saved, gatewayId: gateway.id })
+  const bases = []
+  const reports = []
+  const runtime = runtimeWith(dir, {
+    fetchImpl: async () => { throw new Error('directory down') },
+    onStatus (status) { reports.push(status) },
+    createAgent ({ baseUrl }) {
+      bases.push(baseUrl)
+      return { start () {}, async stop () {} }
+    }
+  })
+  runtime.start()
+  try {
+    await until(() => bases.length >= 1)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(bases.map(url => new URL(url).hostname), [gateway.primary])
+    assert.deepEqual(reports, [])
+    const state = fleet.readState(fleet.statePath(dir))
+    assert.equal(state.gatewayId, gateway.id)
+    assert.equal(state.fleet.gateways.find(item => item.id === gateway.id).primary, gateway.primary)
+  } finally {
+    await runtime.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('startup dials updated gateway hosts from a newer directory', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anubis-fleet-refresh-'))
+  const previous = fleet.validate(document)
+  fleet.writeState(fleet.statePath(dir), { fleet: previous, gatewayId: 'vps1' })
+  const bases = []
+  const runtime = runtimeWith(dir, {
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        ...document,
+        revision: 6,
+        gateways: [
+          { id: 'vps1', primary: 'edge-a.example', backup: 'edge-a-backup.example', weight: 1 },
+          { id: 'vps2', primary: 'edge-b.example', backup: 'edge-b-backup.example', weight: 1 }
+        ]
+      })
+    }),
+    createAgent ({ baseUrl }) {
+      bases.push(baseUrl)
+      return { start () {}, async stop () {} }
+    }
+  })
+  runtime.start()
+  try {
+    await until(() => bases.length >= 1)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(bases.map(url => new URL(url).hostname), ['edge-a.example'])
+    const updated = fleet.readState(fleet.statePath(dir))
+    assert.equal(updated.gatewayId, 'vps1')
+    assert.equal(updated.fleet.revision, 6)
+    assert.equal(updated.fleet.gateways.find(item => item.id === 'vps1').primary, 'edge-a.example')
+  } finally {
+    await runtime.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an older fleet directory does not replace the saved gateway hosts', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anubis-fleet-stale-'))
+  const previous = fleet.validate(document)
+  fleet.writeState(fleet.statePath(dir), { fleet: previous, gatewayId: 'vps1' })
+  const bases = []
+  const runtime = runtimeWith(dir, {
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        ...document,
+        revision: 4,
+        gateways: [
+          { id: 'vps1', primary: 'old-should-not-win.example', backup: 'old-backup.example', weight: 1 },
+          { id: 'vps2', primary: 'edge-b.example', backup: 'edge-b-backup.example', weight: 1 }
+        ]
+      })
+    }),
+    createAgent ({ baseUrl }) {
+      bases.push(baseUrl)
+      return { start () {}, async stop () {} }
+    }
+  })
+  runtime.start()
+  try {
+    await until(() => bases.length >= 1)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(bases.map(url => new URL(url).hostname), ['devices-anubis.pw'])
+    const kept = fleet.readState(fleet.statePath(dir))
+    assert.equal(kept.gatewayId, 'vps1')
+    assert.equal(kept.fleet.revision, previous.revision)
+    assert.equal(kept.fleet.gateways.find(item => item.id === 'vps1').primary, 'devices-anubis.pw')
+  } finally {
+    await runtime.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
