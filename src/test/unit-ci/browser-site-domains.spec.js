@@ -35,6 +35,50 @@ test('expired, private, IP and malformed cookie domains are not candidates', asy
   assert.equal(result.excludedCount, 6)
 })
 
+test('a closed browser yields no cookie read, and unsafe labels stay out of the inventory', async () => {
+  let reads = 0
+  const policy = createPolicyEngine()
+  const driver = {
+    engine: 'edge',
+    listBrowsers: () => [],
+    cookies: async () => { reads++; return [{ domain: 'secret.example' }] }
+  }
+  const handlers = createHandlers({ policy })
+  await assert.rejects(handlers['site.domains']({ driver, browserId: 'b_12345678' }), { code: 'BROWSER_NOT_FOUND' })
+  assert.equal(reads, 0)
+
+  const longLabel = 'a'.repeat(64) + '.example'
+  const exactLabel = 'a'.repeat(63) + '.example'
+  const longName = 'b'.repeat(63) + '.' + 'c'.repeat(63) + '.' + 'd'.repeat(63) + '.' + 'e'.repeat(61)
+  const longerName = longName + 'x'
+  assert.equal(longName.length, 253)
+  assert.equal(longerName.length, 254)
+  const now = Date.now() / 1000
+  const result = await fixture([
+    { domain: exactLabel },
+    { domain: longLabel },
+    { domain: '-bad.test' },
+    { domain: 'bad-.test' },
+    { domain: 'a..b.test' },
+    { domain: 'example.test.' },
+    { domain: longName },
+    { domain: longerName },
+    { domain: '::1' },
+    { domain: 'session.test', expires: 0 },
+    { domain: 'just-expired.test', expires: now },
+    { domain: 'still-valid.test', expires: now + 120 }
+  ])()
+  assert.deepEqual(result.domains, [exactLabel, 'session.test', 'still-valid.test', longName].sort())
+  assert.equal(result.excludedCount, 8)
+  const bare = createHandlers({ policy })
+  const unnamed = {
+    engine: 'chrome',
+    listBrowsers: () => [{ browserId: 'b_12345678', profileMode: 'managed' }],
+    cookies: async () => []
+  }
+  assert.equal((await bare['site.domains']({ driver: unnamed, browserId: 'b_12345678' })).profileId, 'default')
+})
+
 test('inventory overflow fails rather than silently returning an incomplete list', async () => {
   await assert.rejects(fixture(Array.from({ length: 1001 }, (_, i) => ({ domain: 'site' + i + '.test' })))(), { code: 'LIMIT_EXCEEDED' })
 })
