@@ -63,7 +63,7 @@ if ($result.security.status -ne 'ok' -or $result.software.status -ne 'ok') { $re
 `
 }
 
-function createClientInventory ({ platform = process.platform, env = process.env, spawn: launch = spawn, now = Date.now, timeoutMs = 20000, ttlMs = 15 * 60 * 1000, onError = error => console.warn('Client inventory collection failed:', error.code || 'COLLECTOR_FAILED') } = {}) {
+function createClientInventory ({ platform = process.platform, env = process.env, spawn: launch = spawn, now = Date.now, timeoutMs = 20000, ttlMs = 15 * 60 * 1000, onError = error => console.warn('Client inventory collection failed:', error.code || 'COLLECTOR_FAILED'), arch = process.arch } = {}) {
   const empty = status => ({
     version: 1,
     status,
@@ -81,7 +81,7 @@ function createClientInventory ({ platform = process.platform, env = process.env
     refreshedAt = now()
     value = { ...value, status: 'collecting' }
     const root = env.SystemRoot && path.win32.isAbsolute(env.SystemRoot) ? env.SystemRoot : 'C:\\Windows'
-    const system = process.arch === 'ia32' && env.PROCESSOR_ARCHITEW6432 ? 'Sysnative' : 'System32'
+    const system = arch === 'ia32' && env.PROCESSOR_ARCHITEW6432 ? 'Sysnative' : 'System32'
     const command = path.win32.join(root, system, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     pending = new Promise(resolve => {
       let child
