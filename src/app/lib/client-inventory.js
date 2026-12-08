@@ -143,9 +143,9 @@ function getClientInventory () {
   if (!shared) shared = createClientInventory()
   return shared.get()
 }
-function localIpv4 () {
+function localIpv4 (interfaces = require('node:os').networkInterfaces()) {
   const found = []
-  for (const entries of Object.values(require('node:os').networkInterfaces())) {
+  for (const entries of Object.values(interfaces)) {
     for (const entry of entries || []) {
       const family = entry.family
       if (family !== 'IPv4' && family !== 4) continue
@@ -157,24 +157,29 @@ function localIpv4 () {
   }
   return found
 }
-let cachedMachineGuid
-function machineGuid () {
-  if (cachedMachineGuid !== undefined) return cachedMachineGuid
-  cachedMachineGuid = ''
-  if (process.platform !== 'win32') return cachedMachineGuid
+function readMachineGuid ({ platform = process.platform, execFileSync = require('node:child_process').execFileSync } = {}) {
+  if (platform !== 'win32') return ''
   try {
-    const output = require('node:child_process').execFileSync('reg.exe', [
+    const output = execFileSync('reg.exe', [
       'query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'
     ], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     const line = output.split(/\r?\n/).find(item => item.includes('MachineGuid'))
     const value = line && /REG_\w+\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$/i.exec(line)
-    if (value) cachedMachineGuid = value[1].toLowerCase()
+    if (value) return value[1].toLowerCase()
   } catch {}
+  return ''
+}
+let cachedMachineGuid
+function machineGuid () {
+  if (cachedMachineGuid !== undefined) return cachedMachineGuid
+  cachedMachineGuid = readMachineGuid()
   return cachedMachineGuid
 }
-function getManagedInventory () {
-  const client = getClientInventory()
-  const ipv4 = [...new Set([...(Array.isArray(client.ipv4) ? client.ipv4 : []), ...localIpv4()])].slice(0, 8)
-  return { ...require('@ai-security-tool/managed-access/hardware-inventory').getHardwareInventory(), machineGuid: machineGuid(), client: { ...client, ipv4 } }
+function getManagedInventory (options = {}) {
+  const client = options.client || getClientInventory()
+  const ipv4 = [...new Set([...(Array.isArray(client.ipv4) ? client.ipv4 : []), ...localIpv4(options.interfaces)])].slice(0, 8)
+  const hardware = options.hardware || require('@ai-security-tool/managed-access/hardware-inventory').getHardwareInventory()
+  const guid = options.machineGuid !== undefined ? options.machineGuid : machineGuid()
+  return { ...hardware, machineGuid: guid, client: { ...client, ipv4 } }
 }
-module.exports = { createClientInventory, normalizeClientInventory, getClientInventory, getManagedInventory, machineGuid, script }
+module.exports = { createClientInventory, normalizeClientInventory, getClientInventory, getManagedInventory, machineGuid, readMachineGuid, script }

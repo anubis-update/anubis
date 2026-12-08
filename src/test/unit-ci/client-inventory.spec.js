@@ -2,7 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
-const { createClientInventory, normalizeClientInventory, script } = require('../../app/lib/client-inventory')
+const { createClientInventory, getManagedInventory, normalizeClientInventory, readMachineGuid, script } = require('../../app/lib/client-inventory')
 
 const record = () => ({
   version: 1,
@@ -104,4 +104,82 @@ test('collection reports timeout, excessive output and malformed snapshots expli
   }
   const unsupported = createClientInventory({ platform: 'linux', spawn: () => assert.fail('Unsupported platform must not launch PowerShell') })
   assert.equal((await unsupported.wait()).status, 'unavailable')
+})
+
+test('machine guid accepts only a full registry value and ignores failed or partial reads', () => {
+  const calls = []
+  const guid = 'AABBCCDD-EEFF-0011-2233-445566778899'
+  const execFileSync = (file, args, options) => {
+    calls.push({ file, args, options })
+    return [
+      'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography',
+      '    MachineGuid    REG_SZ    ' + guid,
+      ''
+    ].join('\r\n')
+  }
+  assert.equal(readMachineGuid({ platform: 'linux', execFileSync }), '')
+  assert.equal(calls.length, 0)
+  assert.equal(readMachineGuid({ platform: 'win32', execFileSync }), guid.toLowerCase())
+  assert.deepEqual(calls, [{
+    file: 'reg.exe',
+    args: ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
+    options: { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  }])
+  const rejected = [
+    '    MachineGuid    REG_SZ    {' + guid + '}',
+    '    MachineGuid    REG_SZ    ' + guid + ' extra',
+    '    MachineGuid    REG_SZ    not-a-guid',
+    '    Other    REG_SZ    ' + guid,
+    '    MachineGuid    REG_SZ    not-a-guid\r\n    Other    REG_SZ    ' + guid
+  ]
+  for (const output of rejected) {
+    assert.equal(readMachineGuid({ platform: 'win32', execFileSync: () => output }), '')
+  }
+  assert.equal(readMachineGuid({
+    platform: 'win32',
+    execFileSync: () => '    MachineGuid    REG_EXPAND_SZ    ' + guid + '   '
+  }), guid.toLowerCase())
+  assert.equal(readMachineGuid({ platform: 'win32', execFileSync: () => { throw new Error('reg missing') } }), '')
+  assert.equal(readMachineGuid({ platform: 'win32', execFileSync: () => 12 }), '')
+})
+
+test('managed inventory publishes client addresses before routable local ones and stops at 8', () => {
+  const hardware = { hostname: 'desk', machineGuid: 'stale' }
+  const client = {
+    version: 1,
+    status: 'ok',
+    role: 'user',
+    ipv4: ['10.0.0.1', '10.0.0.1', '8.8.8.8', '1.1.1.1', '9.9.9.9', '4.4.4.4', '1.0.0.1', '8.8.4.4']
+  }
+  const interfaces = {
+    Loopback: [{ family: 'IPv4', internal: true, address: '127.0.0.1' }],
+    Ethernet: [
+      { family: 'IPv6', internal: false, address: 'fe80::1' },
+      { family: 'IPv4', internal: false, address: '127.0.0.2' },
+      { family: 'IPv4', internal: false, address: '169.254.10.9' },
+      { family: 4, internal: false, address: '10.0.0.1' },
+      { family: 'IPv4', internal: false, address: '192.168.1.20' },
+      { family: 'IPv4', internal: false, address: 10 },
+      { family: 'IPv4', internal: false, address: '192.168.1.21' }
+    ],
+    Missing: null
+  }
+  const merged = getManagedInventory({ client, interfaces, hardware, machineGuid: 'guid-1' })
+  assert.equal(merged.hostname, 'desk')
+  assert.equal(merged.machineGuid, 'guid-1')
+  assert.equal(merged.client.status, 'ok')
+  assert.equal(merged.client.role, 'user')
+  assert.deepEqual(merged.client.ipv4, [
+    '10.0.0.1', '8.8.8.8', '1.1.1.1', '9.9.9.9', '4.4.4.4', '1.0.0.1', '8.8.4.4', '192.168.1.20'
+  ])
+  const withoutClientAddresses = getManagedInventory({
+    client: { version: 1, status: 'unavailable', role: null, ipv4: '10.9.9.9' },
+    interfaces: { Ethernet: [{ family: 'IPv4', internal: false, address: '10.1.1.1' }] },
+    hardware,
+    machineGuid: ''
+  })
+  assert.deepEqual(withoutClientAddresses.client.ipv4, ['10.1.1.1'])
+  assert.equal(withoutClientAddresses.machineGuid, '')
+  assert.equal(withoutClientAddresses.hostname, 'desk')
+  assert.equal(withoutClientAddresses.client.status, 'unavailable')
 })
