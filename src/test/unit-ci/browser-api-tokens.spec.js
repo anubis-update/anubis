@@ -21,6 +21,17 @@ test('list never exposes token material; revoke removes one token only', () => {
   assert.equal(s.list().length, 1)
 })
 
+test('labels are truncated and non-strings are omitted', () => {
+  const s = createTokenStore({ now: () => 1000 })
+  const tok = s.issue('agent', 5000, { label: 'k'.repeat(80) })
+  const listed = s.list()
+  assert.equal(listed[0].label, 'k'.repeat(60))
+  assert.equal(JSON.stringify(listed).includes(tok), false)
+  s.issue('operator', 5000, { label: { injected: true } })
+  assert.equal(s.list()[1].label, undefined)
+  assert.equal(JSON.stringify(s.list()).includes('injected'), false)
+})
+
 test('expired tokens vanish from list and verify', () => {
   let t = 0
   const s = createTokenStore({ now: () => t })
