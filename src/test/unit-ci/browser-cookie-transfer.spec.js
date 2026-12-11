@@ -19,6 +19,15 @@ test('encrypted cookies: authenticated file roundtrip, fresh nonces and no plain
   await assert.rejects(encryptCookies([{ ...cookies[0], domain: 'https://bad.test/path' }], password), { code: 'INVALID_REQUEST' })
 })
 
+test('encrypted cookie files reject extra fields, a wrong salt length and an unbounded cookie list', async () => {
+  const artifact = await encryptCookies(cookies, password)
+  await assert.rejects(decryptCookies({ ...artifact, note: 'extra' }, password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(decryptCookies([], password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(decryptCookies({ ...artifact, salt: Buffer.alloc(8).toString('base64') }, password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptCookies(Array.from({ length: 10001 }, () => cookies[0]), password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptCookies(cookies, 'c'.repeat(257)), { code: 'INVALID_REQUEST' })
+})
+
 function fixture () {
   const audit = []
   const imports = []

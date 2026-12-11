@@ -170,6 +170,100 @@ test('subframe navigations do not emit a nav event', async () => {
   assert.equal(f.events.length, 0)
 })
 
+test('title events follow only the attached page target', async () => {
+  const f = fixture()
+  await f.cdp.open({ id: 'a', url: 'https://example.org' })
+  const page = f.clients[0]
+  page.targetId = 'page-1'
+  f.events.length = 0
+  page.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'other-tab', title: 'Other tab' } })
+  page.emit('Target.targetInfoChanged', { targetInfo: { title: 'Missing target' } })
+  page.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'page-1', title: 12 } })
+  assert.equal(f.events.length, 0)
+  page.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'page-1', title: 'This page' } })
+  assert.deepEqual(f.events, [{ id: 'a', event: { t: 'title', title: 'This page' } }])
+})
+
+test('closing one browser drops only the sessions attached to it', async () => {
+  const browsers = [{}, {}]
+  let opened = 0
+  const closed = []
+  const f = fixture({
+    launcher: async () => {
+      const browser = browsers[opened++]
+      return { client: browser, close () { closed.push(browser) } }
+    },
+    onClosed: ({ id }) => closed.push(id)
+  })
+  await f.cdp.open({ id: 'a', url: 'https://a.example' })
+  await f.cdp.open({ id: 'b', url: 'https://b.example' })
+  f.cdp.closeBrowser(browsers[0])
+  assert.deepEqual(closed, [browsers[0], 'a'])
+  assert.equal(f.cdp.count(), 1)
+  assert.equal(f.clients[0].closed, true)
+  assert.equal(f.clients[1].closed, false)
+  assert.equal(f.cdp._sessions.has('b'), true)
+  f.cdp.closeBrowser(browsers[0])
+  f.cdp.closeBrowser({})
+  assert.equal(f.cdp.count(), 1)
+})
+
+test('browser process exit closes its session and unsubscribes the exit hook', async () => {
+  let notify
+  const f = fixture({
+    launcher: async () => ({
+      close () {},
+      onExit (cb) {
+        notify = cb
+        return () => { notify = null }
+      }
+    })
+  })
+  await f.cdp.open({ id: 'a', url: 'https://example.org' })
+  notify()
+  assert.equal(f.cdp.count(), 0)
+  assert.equal(f.clients[0].closed, true)
+  assert.equal(notify, null)
+})
+
+test('retarget follows only the owning browser and drops a client opened after the session closed', async () => {
+  const owner = {}
+  const other = {}
+  const replacement = []
+  let releaseAttach
+  let attached
+  const attachStarted = new Promise(resolve => { attached = resolve })
+  const attachGate = new Promise(resolve => { releaseAttach = resolve })
+  const f = fixture({
+    launcher: async () => ({ client: owner, close () {} }),
+    cdpClient: async (_handle, options = {}) => {
+      const client = fakeClient()
+      client.targetId = options.targetId || 'initial'
+      if (options.targetId === 'next') {
+        replacement.push(client)
+        attached()
+        await attachGate
+      }
+      return client
+    }
+  })
+  await f.cdp.open({ id: 'a', url: 'https://example.org' })
+  const page = f.cdp._sessions.get('a').client
+  await f.cdp.activateTarget(owner, 'initial')
+  assert.equal(f.cdp._sessions.get('a').client, page)
+  assert.equal(page.closed, false)
+  await f.cdp.activateTarget(other, 'next')
+  assert.equal(replacement.length, 0)
+  const pending = f.cdp.activateTarget(owner, 'next')
+  await attachStarted
+  f.cdp.close({ id: 'a' })
+  releaseAttach()
+  await pending
+  assert.equal(f.cdp.count(), 0)
+  assert.equal(replacement[0].closed, true)
+  assert.equal(f.events.some(item => item.event && item.event.url === 'https://example.org/new'), false)
+})
+
 test('loading, title and error events are forwarded with the rbi shapes', async () => {
   const f = fixture()
   await f.cdp.open({ id: 'a', url: 'https://example.org' })

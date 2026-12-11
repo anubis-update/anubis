@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
-const { encryptPasswordFile, decryptPasswordFile } = require('../../app/lib/browser-api/password-file')
+const { encryptPasswordFile, decryptPasswordFile, MAX_BYTES } = require('../../app/lib/browser-api/password-file')
 const { createPasswordTransfer } = require('../../app/lib/browser-api/password-transfer')
 const { createNativePasswordTransfer } = require('../../app/lib/browser-api/password-native-transfer')
 const { createBrowserHubController } = require('../../app/lib/browser-api/hub-controller')
@@ -46,6 +46,26 @@ test('password files: authenticated CSV encryption, fresh nonces, bounds and wro
   await assert.rejects(encryptPasswordFile(Buffer.from('invalid,csv\n'), password), { code: 'INVALID_REQUEST' })
   await assert.rejects(encryptPasswordFile(plain, 'short'), { code: 'INVALID_REQUEST' })
   await assert.rejects(decryptPasswordFile({ ...encrypted, data: 'A'.repeat(3 * 1024 * 1024 + 1) }, password), { code: 'INVALID_REQUEST' })
+})
+
+test('password files reject extra fields, binary CSV, size and passphrase bounds before any plaintext is returned', async () => {
+  const plain = csv()
+  const encrypted = await encryptPasswordFile(plain, password)
+  const accepted = 'p'.repeat(256)
+  assert.deepEqual(await decryptPasswordFile(await encryptPasswordFile(plain, accepted), accepted), plain)
+  for (const artifact of [
+    { ...encrypted, note: 'extra' },
+    [],
+    null,
+    { ...encrypted, salt: Buffer.alloc(8).toString('base64') },
+    { ...encrypted, iv: Buffer.alloc(8).toString('base64') }
+  ]) await assert.rejects(decryptPasswordFile(artifact, password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile(Buffer.concat([plain, Buffer.from([0])]), password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile(Buffer.alloc(MAX_BYTES + 1), password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile(Buffer.alloc(0), password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile('name,url,username,password\n', password), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile(plain, 'p'.repeat(257)), { code: 'INVALID_REQUEST' })
+  await assert.rejects(encryptPasswordFile(plain, 123456789012), { code: 'INVALID_REQUEST' })
 })
 
 test('admin password jobs: consent/policy, encrypted-only result, no secret audit, actual native success required', async () => {
