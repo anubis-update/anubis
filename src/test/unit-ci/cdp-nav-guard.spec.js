@@ -35,6 +35,40 @@ test('every hop incl. redirect to a private target is checked; blocked hops fail
   assert.ok(!JSON.stringify(events).includes('SECRET'))
 })
 
+test('a guard attached to one session does not continue or fail another session', async () => {
+  const c = createFakeCdp()
+  const events = []
+  const g = createNavGuard({ client: c, checkUrl: () => ({ ok: false, reason: 'blocked' }), emit: (e, d) => events.push(d) })
+  await g.attach('S1', 't1')
+  c.emit('Fetch.requestPaused', { requestId: 'other', request: { url: 'http://127.0.0.1/secret' } }, 'S2')
+  await tick()
+  assert.deepEqual(c.calls.filter((x) => x.method !== 'Fetch.enable'), [])
+  assert.equal(events.length, 0)
+  assert.equal(JSON.stringify(c.calls).includes('secret'), false)
+})
+
+test('uppercase schemes still block private targets, and the event omits userinfo', async () => {
+  const c = createFakeCdp()
+  const policy = createPolicyEngine()
+  const events = []
+  const g = createNavGuard({ client: c, checkUrl: (u) => policy.checkUrl(u), emit: (e, d) => events.push(d) })
+  await g.attach('S1', 'tab-a')
+  c.emit('Fetch.requestPaused', { requestId: 'r1', request: { url: 'HTTP://user:secret@127.0.0.1/admin?token=secret' } }, 'S1')
+  c.emit('Fetch.requestPaused', { requestId: 'r2', request: { url: 'HTTPS://example.com/ok' } }, 'S1')
+  await tick()
+  const decisions = c.calls.filter((x) => /continue|fail/.test(x.method)).map((x) => [x.method, x.params.requestId, x.sessionId])
+  assert.deepEqual(decisions, [
+    ['Fetch.failRequest', 'r1', 'S1'],
+    ['Fetch.continueRequest', 'r2', 'S1']
+  ])
+  assert.equal(c.calls.find((x) => x.method === 'Fetch.failRequest').params.errorReason, 'BlockedByClient')
+  assert.equal(events.length, 1)
+  assert.equal(events[0].tabId, 'tab-a')
+  assert.equal(events[0].data.origin, 'http://127.0.0.1')
+  assert.equal(events[0].data.redirect, false)
+  assert.equal(JSON.stringify(events).includes('secret'), false)
+})
+
 test('non-http requests are continued; check errors fail closed; attach is idempotent per session', async () => {
   const c = createFakeCdp()
   let boom = false
