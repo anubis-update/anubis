@@ -27,7 +27,7 @@ function getKnownHostCandidates (host, port) {
 }
 
 function escapeRegExp (value) {
-  return value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
+  return value.replace(/[|\\{}()[\]^$+?.*]/g, '\\$&')
 }
 
 function wildcardToRegExp (value) {

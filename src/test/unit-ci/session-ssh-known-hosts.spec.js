@@ -10,6 +10,7 @@ const {
   appendKnownHost,
   buildHostMismatchPrompt,
   checkKnownHosts,
+  createHostVerifier,
   getHostKeyMeta,
   matchesKnownHostField,
   removeKnownHost,
@@ -178,5 +179,110 @@ describe('ssh known_hosts verification', () => {
     assert.equal(prompt.cancelText, 'Reject')
     assert.ok(prompt.instructions.some(i => i.includes('WARNING')))
     assert.ok(prompt.instructions.some(i => i.includes('router.test')))
+  })
+
+  test('wildcards stay inside the host pattern and do not abort other entries', async () => {
+    assert.equal(matchesKnownHostField('?.example.test', 'a.example.test', 22), true)
+    assert.equal(matchesKnownHostField('?.example.test', 'ab.example.test', 22), false)
+    assert.equal(matchesKnownHostField('?.example.test', 'aXexample.test', 22), false)
+    assert.equal(matchesKnownHostField('*.example.test', 'a.example.test', 22), true)
+    assert.equal(matchesKnownHostField('*.example.test', 'a.b.example.test', 22), true)
+    assert.equal(matchesKnownHostField('*.example.test', 'example.test', 22), false)
+    assert.equal(matchesKnownHostField('*.example.test', 'a.example.test.evil', 22), false)
+    assert.equal(matchesKnownHostField('*.example.test', 'aXexample.test', 22), false)
+    assert.equal(matchesKnownHostField('!secret.example.test,*.example.test', 'secret.example.test', 22), false)
+    assert.equal(matchesKnownHostField('!secret.example.test,*.example.test', 'www.example.test', 22), true)
+    assert.equal(matchesKnownHostField('*.example.test,!secret.example.test', 'secret.example.test', 22), false)
+    const tempDir = await fs.promises.mkdtemp(join(os.tmpdir(), 'electerm-known-hosts-'))
+    try {
+      const knownHostsPath = join(tempDir, 'known_hosts')
+      const hostKey = createHostKey('wildcard')
+      const meta = getHostKeyMeta(hostKey)
+      await fs.promises.writeFile(knownHostsPath, [
+        '# *.comment.test must not be parsed',
+        `*.other.test ${meta.keyType} ${meta.keyData}`,
+        `example.test ${meta.keyType} ${meta.keyData}`
+      ].join('\n') + '\n')
+      const exact = await checkKnownHosts({ host: 'example.test', port: 22, hostKey, knownHostsPath })
+      const inside = await checkKnownHosts({ host: 'a.other.test', port: 22, hostKey, knownHostsPath })
+      const outside = await checkKnownHosts({ host: 'a.other.test.evil', port: 22, hostKey, knownHostsPath })
+      const crossedDot = await checkKnownHosts({ host: 'aXother.test', port: 22, hostKey, knownHostsPath })
+      assert.equal(exact.status, 'match')
+      assert.equal(inside.status, 'match')
+      assert.equal(outside.status, 'not-found')
+      assert.equal(crossedDot.status, 'not-found')
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a pinned non-default port and a negation do not authorize a different target', () => {
+    const salt = crypto.randomBytes(20)
+    const candidate = '[db.example.test]:2222'
+    const digest = crypto.createHmac('sha1', salt).update(candidate).digest('base64')
+    const hashed = `|1|${salt.toString('base64')}|${digest}`
+    assert.equal(matchesKnownHostField(hashed, 'db.example.test', 2222), true)
+    assert.equal(matchesKnownHostField(hashed, 'db.example.test', 22), false)
+    assert.equal(matchesKnownHostField(hashed, 'other.example.test', 2222), false)
+    assert.equal(matchesKnownHostField('|1|%%%|%%%', 'db.example.test', 2222), false)
+    assert.equal(matchesKnownHostField('[bastion.example.test]:2222', 'bastion.example.test', 2222), true)
+    assert.equal(matchesKnownHostField('[bastion.example.test]:2222', 'bastion.example.test', 22), false)
+    assert.equal(matchesKnownHostField('bastion.example.test,![bastion.example.test]:2222', 'bastion.example.test', 2222), false)
+    assert.equal(matchesKnownHostField('bastion.example.test,![bastion.example.test]:2222', 'bastion.example.test', 22), true)
+  })
+
+  test('a revoked host key is rejected without a trust prompt', async () => {
+    const tempDir = await fs.promises.mkdtemp(join(os.tmpdir(), 'electerm-known-hosts-'))
+    try {
+      const knownHostsPath = join(tempDir, 'known_hosts')
+      const hostKey = createHostKey('revoked')
+      const meta = getHostKeyMeta(hostKey)
+      await fs.promises.writeFile(
+        knownHostsPath,
+        `@revoked example.test ${meta.keyType} ${meta.keyData}\n`,
+        { mode: 0o600 }
+      )
+      const revoked = await checkKnownHosts({
+        host: 'example.test',
+        port: 22,
+        hostKey,
+        knownHostsPath
+      })
+      assert.equal(revoked.status, 'revoked')
+      let prompted = false
+      const errors = []
+      const decide = createHostVerifier({
+        host: 'example.test',
+        port: 22,
+        knownHostsPath,
+        confirm: async () => {
+          prompted = true
+          return true
+        },
+        onError: error => errors.push(error)
+      })
+      const accepted = await new Promise(resolve => {
+        decide(hostKey, resolve)
+      })
+      assert.equal(accepted, false)
+      assert.equal(prompted, false)
+      assert.equal(errors.length, 1)
+      assert.match(errors[0].message, /verification failed/)
+      const otherKey = createHostKey('other-host')
+      const otherMeta = getHostKeyMeta(otherKey)
+      await fs.promises.writeFile(knownHostsPath, [
+        `@revoked other.test ${otherMeta.keyType} ${otherMeta.keyData}`,
+        `example.test ${meta.keyType} ${meta.keyData}`
+      ].join('\n') + '\n')
+      const kept = await checkKnownHosts({
+        host: 'example.test',
+        port: 22,
+        hostKey,
+        knownHostsPath
+      })
+      assert.equal(kept.status, 'match')
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true })
+    }
   })
 })
